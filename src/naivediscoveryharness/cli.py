@@ -11,10 +11,22 @@ from naivediscoveryharness.runner import HarnessError, RunConfig, run_discovery
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="naivediscoveryharness",
-        description="Ask Copilot CLI to find security vulnerabilities in code and Azure inventory.",
+        description="Ask Copilot CLI to find security vulnerabilities in code and/or Azure inventory.",
     )
-    parser.add_argument("repository", type=Path, help="local source repository")
-    parser.add_argument("inventory", type=Path, help="Azure inventory file or directory")
+    parser.add_argument(
+        "--code",
+        "--repository",
+        dest="repository",
+        type=Path,
+        help="local source repository",
+    )
+    parser.add_argument(
+        "--config",
+        "--inventory",
+        dest="inventory",
+        type=Path,
+        help="Azure inventory file or directory",
+    )
     parser.add_argument("--model", default="auto", help="Copilot model name (default: auto)")
     parser.add_argument(
         "--output-dir",

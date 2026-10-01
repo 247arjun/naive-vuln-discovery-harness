@@ -12,8 +12,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-PROMPT = """Find security vulnerabilities in the source repository at ./repository and the Azure resource inventory at ./inventory. Investigate autonomously. Report each finding with the evidence needed to verify it."""
-
 READ_ONLY_TOOLS = ("view", "grep", "glob")
 IGNORED_INPUT_NAMES = frozenset({".git", ".naivediscoveryharness-runs"})
 
@@ -24,9 +22,9 @@ class HarnessError(RuntimeError):
 
 @dataclass(frozen=True)
 class RunConfig:
-    repository: Path
-    inventory: Path
     output_dir: Path
+    repository: Path | None = None
+    inventory: Path | None = None
     model: str = "auto"
     timeout_seconds: int = 1800
     copilot_command: str = "copilot"
@@ -41,13 +39,15 @@ class RunResult:
 
 
 def run_discovery(config: RunConfig) -> RunResult:
-    repository = config.repository.expanduser().resolve(strict=True)
-    inventory = config.inventory.expanduser().resolve(strict=True)
+    repository = _resolve_optional_path(config.repository)
+    inventory = _resolve_optional_path(config.inventory)
     output_dir = config.output_dir.expanduser().resolve()
 
-    if not repository.is_dir():
+    if repository is None and inventory is None:
+        raise HarnessError("at least one of --code or --config is required")
+    if repository is not None and not repository.is_dir():
         raise HarnessError(f"repository is not a directory: {repository}")
-    if not inventory.is_file() and not inventory.is_dir():
+    if inventory is not None and not inventory.is_file() and not inventory.is_dir():
         raise HarnessError(f"inventory is not a file or directory: {inventory}")
     if config.timeout_seconds <= 0:
         raise HarnessError("timeout must be greater than zero")
@@ -58,8 +58,9 @@ def run_discovery(config: RunConfig) -> RunResult:
     if copilot is None:
         raise HarnessError(f"Copilot CLI executable not found: {config.copilot_command}")
 
-    _validate_symlinks(repository)
-    if inventory.is_dir():
+    if repository is not None:
+        _validate_symlinks(repository)
+    if inventory is not None and inventory.is_dir():
         _validate_symlinks(inventory)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -69,7 +70,8 @@ def run_discovery(config: RunConfig) -> RunResult:
 
     started_at = datetime.now(UTC)
     version_before = _copilot_version(copilot)
-    git_metadata = _git_metadata(repository)
+    git_metadata = _git_metadata(repository) if repository is not None else None
+    prompt = _build_prompt(repository is not None, inventory is not None)
     report = ""
     stderr = ""
     returncode = 1
@@ -79,14 +81,16 @@ def run_discovery(config: RunConfig) -> RunResult:
         temporary_dir = Path(temporary)
         workspace = temporary_dir / "workspace"
         workspace.mkdir()
-        _copy_tree(repository, workspace / "repository", excluded=output_dir)
+        if repository is not None:
+            _copy_tree(repository, workspace / "repository", excluded=output_dir)
 
-        inventory_destination = workspace / "inventory"
-        inventory_destination.mkdir()
-        if inventory.is_dir():
-            _copy_tree_contents(inventory, inventory_destination, excluded=output_dir)
-        else:
-            shutil.copy2(inventory, inventory_destination / inventory.name)
+        if inventory is not None:
+            inventory_destination = workspace / "inventory"
+            inventory_destination.mkdir()
+            if inventory.is_dir():
+                _copy_tree_contents(inventory, inventory_destination, excluded=output_dir)
+            else:
+                shutil.copy2(inventory, inventory_destination / inventory.name)
 
         session_path = temporary_dir / "session.md"
         usage_path = temporary_dir / "usage.json"
@@ -99,7 +103,7 @@ def run_discovery(config: RunConfig) -> RunResult:
             "-C",
             str(workspace),
             "-p",
-            PROMPT,
+            prompt,
             "--model",
             config.model,
             "--allow-all-tools",
@@ -167,11 +171,11 @@ def run_discovery(config: RunConfig) -> RunResult:
         "started_at": started_at.isoformat(),
         "finished_at": finished_at.isoformat(),
         "duration_seconds": (finished_at - started_at).total_seconds(),
-        "repository": str(repository),
-        "inventory": str(inventory),
+        "repository": str(repository) if repository is not None else None,
+        "inventory": str(inventory) if inventory is not None else None,
         "git": git_metadata,
         "model": config.model,
-        "prompt": PROMPT,
+        "prompt": prompt,
         "copilot_command": copilot,
         "copilot_version_before": version_before,
         "copilot_version_after": _copilot_version(copilot),
@@ -190,6 +194,23 @@ def run_discovery(config: RunConfig) -> RunResult:
         report=report,
         returncode=returncode,
         timed_out=timed_out,
+    )
+
+
+def _resolve_optional_path(path: Path | None) -> Path | None:
+    return path.expanduser().resolve(strict=True) if path is not None else None
+
+
+def _build_prompt(has_repository: bool, has_inventory: bool) -> str:
+    if has_repository and has_inventory:
+        target = "the source repository at ./repository and the Azure resource inventory at ./inventory"
+    elif has_repository:
+        target = "the source repository at ./repository"
+    else:
+        target = "the Azure resource inventory at ./inventory"
+    return (
+        f"Find security vulnerabilities in {target}. Investigate autonomously. "
+        "Report each finding with the evidence needed to verify it."
     )
 
 

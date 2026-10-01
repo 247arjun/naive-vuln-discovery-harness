@@ -1,6 +1,6 @@
 # Naive Vulnerability Discovery Harness
 
-This harness gives GitHub Copilot CLI a source repository and an Azure resource inventory, then asks it to find security vulnerabilities. The discovery prompt is intentionally naive and contains no vulnerability taxonomy, examples, checklists, or skills.
+This harness gives GitHub Copilot CLI a source repository, an Azure resource inventory, or both, then asks it to find security vulnerabilities. The discovery prompt is intentionally naive and contains no vulnerability taxonomy, examples, checklists, or skills.
 
 ## Requirements
 
@@ -20,15 +20,22 @@ python -m pip install -e .
 ## Run
 
 ```bash
-naivediscoveryharness /path/to/repository /path/to/azure-inventory
+naivediscoveryharness --code /path/to/repository --config /path/to/azure-inventory
 ```
 
-The inventory argument may be one file or a directory. A directory can contain ARM templates, Azure Resource Graph exports, role assignments, identity metadata, policy data, or any other material the model should inspect.
+Either input may be omitted, but at least one is required:
+
+```bash
+naivediscoveryharness --code /path/to/repository
+naivediscoveryharness --config /path/to/azure-inventory
+```
+
+`--repository` is an alias for `--code`, and `--inventory` is an alias for `--config`. The inventory may be one file or a directory. A directory can contain ARM templates, Azure Resource Graph exports, role assignments, identity metadata, policy data, or any other material the model should inspect.
 
 Copilot's current automatic model selection is used by default. A specific currently available model can be selected for a casual comparison:
 
 ```bash
-naivediscoveryharness code/ inventory/ --model MODEL_NAME
+naivediscoveryharness --code code/ --config inventory/ --model MODEL_NAME
 ```
 
 Use `--output-dir` to choose where run artifacts are stored and `--timeout` to change the default 30-minute limit.

@@ -23,10 +23,15 @@ def value(flag):
     return arguments[arguments.index(flag) + 1]
 
 workspace = Path(value("-C"))
-assert (workspace / "repository" / "app.py").is_file()
-assert (workspace / "inventory" / "resources.json").is_file()
-assert not (workspace / "repository" / ".git").exists()
-assert not (workspace / "repository" / ".naivediscoveryharness-runs").exists()
+repository = workspace / "repository"
+inventory = workspace / "inventory"
+assert repository.exists() or inventory.exists()
+if repository.exists():
+    assert (repository / "app.py").is_file()
+    assert not (repository / ".git").exists()
+    assert not (repository / ".naivediscoveryharness-runs").exists()
+if inventory.exists():
+    assert (inventory / "resources.json").is_file()
 
 Path(value("--share")).write_text("session transcript\n", encoding="utf-8")
 Path(value("--usage-output-file")).write_text('{"requests": 1}\n', encoding="utf-8")
@@ -90,6 +95,56 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(arguments[available_tools + 1 : available_tools + 4], ["view", "grep", "glob"])
             self.assertNotIn("--mode", arguments)
             self.assertNotIn("--no-auto-update", arguments)
+
+    def test_allows_repository_without_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository = root / "source"
+            repository.mkdir()
+            (repository / "app.py").write_text("print('hello')\n", encoding="utf-8")
+            fake_copilot = root / "copilot"
+            fake_copilot.write_text(FAKE_COPILOT, encoding="utf-8")
+            fake_copilot.chmod(0o700)
+
+            result = run_discovery(
+                RunConfig(
+                    repository=repository,
+                    output_dir=root / "runs",
+                    copilot_command=str(fake_copilot),
+                )
+            )
+
+            metadata = json.loads((result.run_dir / "run.json").read_text(encoding="utf-8"))
+            self.assertIsNone(metadata["inventory"])
+            self.assertNotIn("./inventory", metadata["prompt"])
+
+    def test_allows_inventory_without_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inventory = root / "inventory"
+            inventory.mkdir()
+            (inventory / "resources.json").write_text("{}\n", encoding="utf-8")
+            fake_copilot = root / "copilot"
+            fake_copilot.write_text(FAKE_COPILOT, encoding="utf-8")
+            fake_copilot.chmod(0o700)
+
+            result = run_discovery(
+                RunConfig(
+                    inventory=inventory,
+                    output_dir=root / "runs",
+                    copilot_command=str(fake_copilot),
+                )
+            )
+
+            metadata = json.loads((result.run_dir / "run.json").read_text(encoding="utf-8"))
+            self.assertIsNone(metadata["repository"])
+            self.assertIsNone(metadata["git"])
+            self.assertNotIn("./repository", metadata["prompt"])
+
+    def test_requires_at_least_one_input(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(HarnessError, "at least one"):
+                run_discovery(RunConfig(output_dir=Path(temporary) / "runs"))
 
     def test_rejects_symlink_that_escapes_repository(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from naivediscoveryharness.cli import build_parser
 from naivediscoveryharness.runner import (
     HarnessError,
     RunConfig,
@@ -118,10 +119,17 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("No findings in fake run", result.report)
             self.assertTrue((result.run_dir / "session.md").is_file())
             self.assertTrue((result.run_dir / "usage.json").is_file())
+            self.assertTrue((result.run_dir / "events.jsonl").is_file())
             self.assertEqual(stat.S_IMODE(result.run_dir.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((result.run_dir / "report.md").stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((result.run_dir / "session.md").stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((result.run_dir / "usage.json").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((result.run_dir / "events.jsonl").stat().st_mode), 0o600)
+            events = [
+                json.loads(line)
+                for line in (result.run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(events[0]["type"], "assistant.message")
 
             metadata = json.loads((result.run_dir / "run.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["model"], "test-model")
@@ -130,6 +138,8 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue(metadata["usage_available"])
             self.assertIsNone(metadata["output_parse_error"])
             self.assertNotIn("copilot_version_required", metadata)
+            self.assertIsNone(metadata["reasoning_effort"])
+            self.assertIsNone(metadata["context_tier"])
 
             usage = json.loads((result.run_dir / "usage.json").read_text(encoding="utf-8"))
             self.assertTrue(usage["available"])
@@ -157,6 +167,8 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(arguments[available_tools + 1 : available_tools + 4], ["view", "grep", "glob"])
             self.assertNotIn("--mode", arguments)
             self.assertNotIn("--no-auto-update", arguments)
+            self.assertNotIn("--reasoning-effort", arguments)
+            self.assertNotIn("--context", arguments)
 
             environment = json.loads(
                 (result.run_dir / "copilot-logs" / "environment.json").read_text(encoding="utf-8")
@@ -165,6 +177,61 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNone(environment["custom_instruction_dirs"])
             self.assertEqual(environment["no_color"], "1")
             self.assertTrue(environment["repository_instruction_file"])
+
+    def test_passes_and_records_explicit_model_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository = root / "source"
+            repository.mkdir()
+            (repository / "app.py").write_text("print('hello')\n", encoding="utf-8")
+            fake_copilot = root / "copilot"
+            fake_copilot.write_text(FAKE_COPILOT, encoding="utf-8")
+            fake_copilot.chmod(0o700)
+
+            result = run_discovery(
+                RunConfig(
+                    repository=repository,
+                    output_dir=root / "runs",
+                    model="test-model",
+                    reasoning_effort="high",
+                    context_tier="long_context",
+                    copilot_command=str(fake_copilot),
+                )
+            )
+
+            self.assertEqual(result.returncode, 0)
+            arguments = json.loads(
+                (result.run_dir / "copilot-logs" / "arguments.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(value_after(arguments, "--reasoning-effort"), "high")
+            self.assertEqual(value_after(arguments, "--context"), "long_context")
+            metadata = json.loads((result.run_dir / "run.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["reasoning_effort"], "high")
+            self.assertEqual(metadata["context_tier"], "long_context")
+
+    def test_rejects_invalid_model_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for config, message in (
+                (RunConfig(output_dir=root / "runs", repository=root, reasoning_effort="invalid"),
+                 "reasoning effort"),
+                (RunConfig(output_dir=root / "runs", repository=root, context_tier="invalid"),
+                 "context tier"),
+            ):
+                with self.subTest(message=message):
+                    with self.assertRaisesRegex(HarnessError, message):
+                        run_discovery(config)
+
+    def test_cli_parses_explicit_model_settings(self) -> None:
+        args = build_parser().parse_args([
+            "--code", "/source", "--model", "test-model",
+            "--reasoning-effort", "high", "--context", "long_context",
+        ])
+        self.assertEqual(args.reasoning_effort, "high")
+        self.assertEqual(args.context_tier, "long_context")
+        defaults = build_parser().parse_args(["--code", "/source"])
+        self.assertIsNone(defaults.reasoning_effort)
+        self.assertIsNone(defaults.context_tier)
 
     def test_allows_repository_without_inventory(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -255,6 +322,49 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(parsed.report, "")
         self.assertIn("without a final assistant response", parsed.parse_error or "")
 
+    def test_parser_accepts_completed_unphased_response(self) -> None:
+        events = [
+            {"type": "assistant.message", "data": {"content": "Investigating.", "toolRequests": []}},
+            {"type": "assistant.turn_end", "data": {}},
+            {"type": "assistant.turn_start", "data": {}},
+            {"type": "assistant.message", "data": {
+                "content": "Reading source.", "toolRequests": [{"name": "view"}],
+            }},
+            {"type": "tool.execution_start", "data": {}},
+            {"type": "tool.execution_complete", "data": {}},
+            {"type": "assistant.message", "data": {"content": "# Findings", "toolRequests": []}},
+            {"type": "assistant.turn_end", "data": {}},
+            {"type": "result", "exitCode": 0},
+        ]
+        parsed = _parse_copilot_output("\n".join(map(json.dumps, events)), require_report=True)
+
+        self.assertEqual(parsed.report, "# Findings")
+        self.assertIsNone(parsed.parse_error)
+
+    def test_parser_rejects_nonterminal_unphased_messages(self) -> None:
+        message = {"type": "assistant.message", "data": {"content": "Investigating."}}
+        end = {"type": "assistant.turn_end", "data": {}}
+        cases = (
+            [message],
+            [message, end, {"type": "assistant.turn_start", "data": {}}],
+            [message, end, {"type": "tool.execution_start", "data": {}}],
+            [message, end, {"type": "tool.execution_complete", "data": {}}],
+            [message, end, {"type": "session.error", "data": {}}],
+            [message, end, {"type": "assistant.message", "data": {
+                "content": "Reading source.", "toolRequests": [{"name": "view"}],
+            }}, end],
+            [{"type": "assistant.message", "data": {
+                "content": "Commentary.", "phase": "commentary",
+            }}, end],
+        )
+        for events in cases:
+            with self.subTest(events=events):
+                parsed = _parse_copilot_output(
+                    "\n".join(map(json.dumps, events)), require_report=True,
+                )
+                self.assertEqual(parsed.report, "")
+                self.assertIn("without a final assistant response", parsed.parse_error or "")
+
     def test_parser_records_explicitly_unavailable_usage(self) -> None:
         parsed = _parse_copilot_output(
             json.dumps(
@@ -294,6 +404,10 @@ class RunnerTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 1)
+            self.assertEqual(
+                (result.run_dir / "events.jsonl").read_text(encoding="utf-8"),
+                "not-json\n",
+            )
             metadata = json.loads((result.run_dir / "run.json").read_text(encoding="utf-8"))
             self.assertIn("invalid JSON", metadata["output_parse_error"])
             self.assertIn(

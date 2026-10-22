@@ -15,6 +15,8 @@ from typing import Any
 
 READ_ONLY_TOOLS = ("view", "grep", "glob")
 IGNORED_INPUT_NAMES = frozenset({".git", ".naivediscoveryharness-runs"})
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+CONTEXT_TIERS = ("default", "long_context")
 
 
 class HarnessError(RuntimeError):
@@ -29,6 +31,8 @@ class RunConfig:
     model: str = "auto"
     timeout_seconds: int = 1800
     copilot_command: str = "copilot"
+    reasoning_effort: str | None = None
+    context_tier: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,10 @@ def run_discovery(config: RunConfig) -> RunResult:
         raise HarnessError("timeout must be greater than zero")
     if not config.model.strip():
         raise HarnessError("model cannot be empty")
+    if config.reasoning_effort is not None and config.reasoning_effort not in REASONING_EFFORTS:
+        raise HarnessError(f"reasoning effort must be one of: {', '.join(REASONING_EFFORTS)}")
+    if config.context_tier is not None and config.context_tier not in CONTEXT_TIERS:
+        raise HarnessError(f"context tier must be one of: {', '.join(CONTEXT_TIERS)}")
 
     copilot = shutil.which(config.copilot_command)
     if copilot is None:
@@ -133,6 +141,10 @@ def run_discovery(config: RunConfig) -> RunResult:
             "--log-dir",
             str(log_dir),
         ]
+        if config.reasoning_effort is not None:
+            command.extend(["--reasoning-effort", config.reasoning_effort])
+        if config.context_tier is not None:
+            command.extend(["--context", config.context_tier])
 
         environment = os.environ.copy()
         environment.pop("COPILOT_ALLOW_ALL", None)
@@ -159,6 +171,7 @@ def run_discovery(config: RunConfig) -> RunResult:
             stdout, stderr = process.communicate()
             copilot_returncode = 124
 
+        _write_private_text(run_dir / "events.jsonl", stdout)
         parsed = _parse_copilot_output(stdout, require_report=copilot_returncode == 0)
         report = parsed.report
         usage = parsed.usage
@@ -190,6 +203,8 @@ def run_discovery(config: RunConfig) -> RunResult:
         "inventory": str(inventory) if inventory is not None else None,
         "git": git_metadata,
         "model": config.model,
+        "reasoning_effort": config.reasoning_effort,
+        "context_tier": config.context_tier,
         "prompt": prompt,
         "copilot_command": copilot,
         "copilot_version_before": version_before,
@@ -218,6 +233,8 @@ def run_discovery(config: RunConfig) -> RunResult:
 
 def _parse_copilot_output(stdout: str, *, require_report: bool) -> CopilotOutput:
     final_messages: list[str] = []
+    unphased_message: str | None = None
+    unphased_turn_finished = False
     usage_checkpoint: dict[str, Any] | None = None
     result_usage: dict[str, Any] | None = None
 
@@ -242,14 +259,32 @@ def _parse_copilot_output(stdout: str, *, require_report: bool) -> CopilotOutput
         event_type = event["type"]
         data = event.get("data")
         if event_type == "assistant.message" and isinstance(data, dict):
+            unphased_message = None
+            unphased_turn_finished = False
             if data.get("phase") == "final_answer" and isinstance(data.get("content"), str):
                 final_messages.append(data["content"])
+            elif (
+                data.get("phase") is None
+                and data.get("toolRequests", []) == []
+                and isinstance(data.get("content"), str)
+            ):
+                # Some providers omit phase even on their final assistant message.
+                unphased_message = data["content"]
+        elif event_type == "assistant.turn_end":
+            unphased_turn_finished = True
+        elif event_type in (
+            "assistant.turn_start", "tool.execution_start", "tool.execution_complete", "session.error",
+        ):
+            unphased_message = None
+            unphased_turn_finished = False
         elif event_type == "session.usage_checkpoint" and isinstance(data, dict):
             usage_checkpoint = data
         elif event_type == "result" and isinstance(event.get("usage"), dict):
             result_usage = event["usage"]
 
     report = "\n\n".join(message for message in final_messages if message)
+    if not report and unphased_turn_finished and unphased_message:
+        report = unphased_message
     if require_report and not report:
         return CopilotOutput(
             report="",

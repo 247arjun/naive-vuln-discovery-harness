@@ -38,6 +38,17 @@ Copilot's current automatic model selection is used by default. A specific curre
 naivediscoveryharness --code code/ --config inventory/ --model MODEL_NAME
 ```
 
+For models that support them, select reasoning effort and the extended context tier:
+
+```bash
+naivediscoveryharness --code code/ --model MODEL_NAME --reasoning-effort high --context long_context
+```
+
+These options are passed directly to Copilot and recorded in `run.json`. When omitted,
+Copilot's defaults are unchanged. The token capacity of `long_context` depends on the
+selected model; it does not guarantee a one-million-token window. Unsupported model
+settings are reported by Copilot rather than silently downgraded.
+
 Use `--output-dir` to choose where run artifacts are stored and `--timeout` to change the default 30-minute limit.
 
 ## Behavior
@@ -61,12 +72,18 @@ Run artifacts are written under `.naivediscoveryharness-runs/` by default:
   run.json
   report.md
   session.md
+  events.jsonl
   usage.json
   stderr.log
   copilot-logs/
 ```
 
 `usage.json` is normalized from Copilot's `session.usage_checkpoint` event. It always exists. If the installed CLI completes without usage accounting, the file explicitly records `"available": false` and a reason. Invalid JSON event output or a successful invocation without a final response makes the harness fail with a nonzero exit code and records the parsing error in `stderr.log` and `run.json`.
+
+The unmodified JSON event output is retained in `events.jsonl`, including on failure.
+Final responses may have an explicit `final_answer` phase or, for providers that omit
+phases, be the last tool-free assistant message in a completed turn. Intermediate
+commentary and unfinished tool calls are not treated as reports.
 
 The source and inventory contents are sent to the configured Copilot model as it inspects them. Review organizational data-handling requirements before using sensitive inventories or repositories.
 

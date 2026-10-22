@@ -5,7 +5,7 @@ This harness gives GitHub Copilot CLI a source repository, an Azure resource inv
 ## Requirements
 
 - Python 3.11 or newer
-- GitHub Copilot CLI, authenticated with `copilot login`
+- GitHub Copilot CLI 1.0.103 or newer, authenticated with `copilot login`
 
 The harness does not pin or disable updates for Copilot CLI. Each run records the CLI version that happened to be installed before and after discovery.
 
@@ -46,10 +46,11 @@ For every run, the harness:
 
 1. Copies the inputs into a temporary workspace without Git metadata or prior default run artifacts.
 2. Uses a fresh temporary Copilot home so personal plugins and skills are absent.
-3. Disables custom instructions, skill retrieval, built-in MCP servers, experimental features, and remote sessions.
-4. Gives the agent only Copilot's `view`, `grep`, and `glob` tools.
-5. Runs the minimal prompt through Copilot's non-interactive agent loop.
-6. Saves the final report, shared session, usage data, logs, and run metadata.
+3. Starts Copilot from the temporary workspace root rather than the copied repository, clears additional custom-instruction directories, and does not trust the workspace. Repository instruction files remain available for vulnerability inspection but are not loaded as workspace instructions.
+4. Disables skill retrieval and built-in MCP servers. Experimental and remote behavior remain off because the harness does not opt into them.
+5. Gives the agent only Copilot's `view`, `grep`, and `glob` tools.
+6. Runs the minimal prompt through Copilot's non-interactive agent loop using its JSON event output.
+7. Saves the final report, shared session, normalized usage data, logs, and run metadata.
 
 Input symlinks that are absolute or escape their input directory are rejected. The temporary input copy is deleted after the run. Each run directory and its files use owner-only permissions because reports and transcripts may contain sensitive data.
 
@@ -64,6 +65,8 @@ Run artifacts are written under `.naivediscoveryharness-runs/` by default:
   stderr.log
   copilot-logs/
 ```
+
+`usage.json` is normalized from Copilot's `session.usage_checkpoint` event. It always exists. If the installed CLI completes without usage accounting, the file explicitly records `"available": false` and a reason. Invalid JSON event output or a successful invocation without a final response makes the harness fail with a nonzero exit code and records the parsing error in `stderr.log` and `run.json`.
 
 The source and inventory contents are sent to the configured Copilot model as it inspects them. Review organizational data-handling requirements before using sensitive inventories or repositories.
 

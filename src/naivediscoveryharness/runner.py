@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 
 READ_ONLY_TOOLS = ("view", "grep", "glob")
@@ -36,6 +37,13 @@ class RunResult:
     report: str
     returncode: int
     timed_out: bool
+
+
+@dataclass(frozen=True)
+class CopilotOutput:
+    report: str
+    usage: dict[str, object]
+    parse_error: str | None = None
 
 
 def run_discovery(config: RunConfig) -> RunResult:
@@ -75,7 +83,10 @@ def run_discovery(config: RunConfig) -> RunResult:
     report = ""
     stderr = ""
     returncode = 1
+    copilot_returncode = 1
     timed_out = False
+    output_parse_error: str | None = None
+    usage: dict[str, object] = _unavailable_usage("Copilot did not produce usage data.")
 
     with tempfile.TemporaryDirectory(prefix="naivediscoveryharness-") as temporary:
         temporary_dir = Path(temporary)
@@ -93,7 +104,6 @@ def run_discovery(config: RunConfig) -> RunResult:
                 shutil.copy2(inventory, inventory_destination / inventory.name)
 
         session_path = temporary_dir / "session.md"
-        usage_path = temporary_dir / "usage.json"
         log_dir = temporary_dir / "copilot-logs"
         copilot_home = temporary_dir / "copilot-home"
         copilot_home.mkdir()
@@ -109,25 +119,17 @@ def run_discovery(config: RunConfig) -> RunResult:
             "--allow-all-tools",
             "--available-tools",
             *READ_ONLY_TOOLS,
-            "--no-custom-instructions",
             "--dynamic-retrieval",
             "skills=off",
             "--disable-builtin-mcps",
             "--disallow-temp-dir",
-            "--no-ask-user",
-            "--no-experimental",
-            "--no-remote",
-            "--no-remote-export",
             "--silent",
             "--stream",
             "off",
             "--output-format",
-            "text",
-            "--no-color",
+            "json",
             "--share",
             str(session_path),
-            "--usage-output-file",
-            str(usage_path),
             "--log-dir",
             str(log_dir),
         ]
@@ -149,18 +151,31 @@ def run_discovery(config: RunConfig) -> RunResult:
             start_new_session=True,
         )
         try:
-            report, stderr = process.communicate(timeout=config.timeout_seconds)
-            returncode = process.returncode
+            stdout, stderr = process.communicate(timeout=config.timeout_seconds)
+            copilot_returncode = process.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate_process_group(process)
-            report, stderr = process.communicate()
-            returncode = 124
+            stdout, stderr = process.communicate()
+            copilot_returncode = 124
+
+        parsed = _parse_copilot_output(stdout, require_report=copilot_returncode == 0)
+        report = parsed.report
+        usage = parsed.usage
+        output_parse_error = parsed.parse_error
+        returncode = copilot_returncode
+        if output_parse_error is not None:
+            stderr = _append_error(stderr, output_parse_error)
+            if returncode == 0:
+                returncode = 1
 
         _write_private_text(run_dir / "report.md", report)
+        _write_private_text(
+            run_dir / "usage.json",
+            json.dumps(usage, indent=2, sort_keys=True) + "\n",
+        )
         _write_private_text(run_dir / "stderr.log", stderr)
         _copy_optional_file(session_path, run_dir / "session.md")
-        _copy_optional_file(usage_path, run_dir / "usage.json")
         if log_dir.exists():
             shutil.copytree(log_dir, run_dir / "copilot-logs")
             _make_tree_private(run_dir / "copilot-logs")
@@ -180,8 +195,12 @@ def run_discovery(config: RunConfig) -> RunResult:
         "copilot_version_before": version_before,
         "copilot_version_after": _copilot_version(copilot),
         "read_only_tools": list(READ_ONLY_TOOLS),
+        "copilot_output_format": "json",
+        "usage_available": usage["available"],
+        "output_parse_error": output_parse_error,
         "timeout_seconds": config.timeout_seconds,
         "timed_out": timed_out,
+        "copilot_returncode": copilot_returncode,
         "returncode": returncode,
     }
     _write_private_text(
@@ -195,6 +214,101 @@ def run_discovery(config: RunConfig) -> RunResult:
         returncode=returncode,
         timed_out=timed_out,
     )
+
+
+def _parse_copilot_output(stdout: str, *, require_report: bool) -> CopilotOutput:
+    final_messages: list[str] = []
+    usage_checkpoint: dict[str, Any] | None = None
+    result_usage: dict[str, Any] | None = None
+
+    for line_number, line in enumerate(stdout.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as error:
+            return CopilotOutput(
+                report="",
+                usage=_unavailable_usage("Copilot JSON output could not be parsed."),
+                parse_error=f"Copilot emitted invalid JSON on stdout line {line_number}: {error.msg}.",
+            )
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            return CopilotOutput(
+                report="",
+                usage=_unavailable_usage("Copilot JSON output had an invalid event shape."),
+                parse_error=f"Copilot emitted an invalid event on stdout line {line_number}.",
+            )
+
+        event_type = event["type"]
+        data = event.get("data")
+        if event_type == "assistant.message" and isinstance(data, dict):
+            if data.get("phase") == "final_answer" and isinstance(data.get("content"), str):
+                final_messages.append(data["content"])
+        elif event_type == "session.usage_checkpoint" and isinstance(data, dict):
+            usage_checkpoint = data
+        elif event_type == "result" and isinstance(event.get("usage"), dict):
+            result_usage = event["usage"]
+
+    report = "\n\n".join(message for message in final_messages if message)
+    if require_report and not report:
+        return CopilotOutput(
+            report="",
+            usage=_normalized_usage(usage_checkpoint, result_usage),
+            parse_error="Copilot exited successfully without a final assistant response.",
+        )
+    return CopilotOutput(
+        report=report,
+        usage=_normalized_usage(usage_checkpoint, result_usage),
+    )
+
+
+def _normalized_usage(
+    checkpoint: dict[str, Any] | None,
+    result_usage: dict[str, Any] | None,
+) -> dict[str, object]:
+    if checkpoint is None:
+        return _unavailable_usage("Copilot did not emit a session.usage_checkpoint event.")
+
+    accounting = checkpoint.get("accountingSnapshot")
+    if not isinstance(accounting, dict):
+        return _unavailable_usage(
+            "Copilot emitted a usage checkpoint without an accounting snapshot."
+        )
+
+    model_metrics = accounting.get("modelMetrics")
+    current_model = checkpoint.get("currentModel")
+    if not isinstance(current_model, str) and isinstance(model_metrics, dict):
+        if len(model_metrics) == 1:
+            current_model = next(iter(model_metrics))
+
+    usage: dict[str, object] = {
+        "schema_version": 1,
+        "available": True,
+        "source_event": "session.usage_checkpoint",
+        "current_model": current_model,
+        "premium_requests": checkpoint.get("totalPremiumRequests"),
+        "total_nano_aiu": checkpoint.get("totalNanoAiu"),
+        "total_api_duration_ms": accounting.get("totalApiDurationMs"),
+        "token_details": accounting.get("tokenDetails"),
+        "model_metrics": model_metrics,
+        "code_changes": accounting.get("codeChanges"),
+    }
+    if result_usage is not None:
+        usage["session_duration_ms"] = result_usage.get("sessionDurationMs")
+    return usage
+
+
+def _unavailable_usage(reason: str) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "available": False,
+        "reason": reason,
+    }
+
+
+def _append_error(stderr: str, error: str) -> str:
+    prefix = stderr.rstrip()
+    return f"{prefix}\n{error}\n" if prefix else f"{error}\n"
 
 
 def _resolve_optional_path(path: Path | None) -> Path | None:
